@@ -1,0 +1,11 @@
+# Approved MISRA C:2012 deviations for the gated (tier A) application code.
+# Justifications: docs/misra.md, section "Deviation register".
+#
+# rule               file (glob)              deviation id
+misra-c2012-11.4     Core/Src/app_tasks.c     DEV-01
+misra-c2012-12.2     Core/Src/app_tasks.c     DEV-01
+misra-c2012-10.8     Core/Src/app_tasks.c     DEV-01
+misra-c2012-7.2      Core/Src/app_tasks.c     DEV-02
+misra-c2012-17.3     Core/Src/app_tasks.c     DEV-02
+misra-c2012-21.6     Core/Src/app_tasks.c     DEV-03
+misra-c2012-8.7      Core/Src/can_protocol.c  DEV-04

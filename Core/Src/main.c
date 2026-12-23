@@ -31,17 +31,16 @@
 #include "FreeRTOS.h"
 #include "queue.h"
 #include "semphr.h"
+#include "app_config.h"
+#include "app_tasks.h"
+#include "fault_injection.h"
+#include "node_messages.h"
+#include "timing_stats.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-typedef struct {
-    int16_t imu_x;
-    int16_t imu_y;
-    int16_t imu_z;
-    uint16_t lidar_mm;
-    uint16_t pot_value;
-} SensorData_t;
+/* SensorData_t is defined in node_messages.h */
 
 /* USER CODE END PTD */
 
@@ -86,6 +85,7 @@ osSemaphoreId canRxSemaphoreHandle;
 osSemaphoreId i2cRxSemaphoreHandle;
 osSemaphoreId spiTxSemaphoreHandle;
 osMutexId i2cMutexHandle;
+osMutexId spiMutexHandle;
 
 /* USER CODE END PV */
 
@@ -149,8 +149,9 @@ int main(void)
   MX_IWDG_Init();
   /* USER CODE BEGIN 2 */
   if(MCP2515_Init()) {
-        HAL_UART_Transmit(&huart2, (uint8_t*)"CAN modul ready!\r\n", 20, 100);
+        HAL_UART_Transmit(&huart2, (uint8_t*)"CAN modul ready!\r\n", 18, 100);
     }
+  App_Init();
 
   /* USER CODE END 2 */
 
@@ -158,6 +159,8 @@ int main(void)
   /* add mutexes, ... */
   osMutexDef(i2cMutex);
   i2cMutexHandle = osMutexCreate(osMutex(i2cMutex));
+  osMutexDef(spiMutex);
+  spiMutexHandle = osMutexCreate(osMutex(spiMutex));
   /* USER CODE END RTOS_MUTEX */
 
   /* USER CODE BEGIN RTOS_SEMAPHORES */
@@ -191,19 +194,28 @@ int main(void)
   }
 
   DataQueueHandle = (osMessageQId)xQueueCreate(10, sizeof(SensorData_t));
+  if ((DataQueueHandle == NULL) || (i2cMutexHandle == NULL) || (spiMutexHandle == NULL) ||
+      (canRxSemaphoreHandle == NULL) || (i2cRxSemaphoreHandle == NULL) ||
+      (spiTxSemaphoreHandle == NULL)) {
+      Error_Handler();
+  }
   /* USER CODE END RTOS_QUEUES */
 
   /* Create the thread(s) */
   /* definition and creation of sensorTask */
-  osThreadDef(sensorTask, StartDefaultTask, osPriorityNormal, 0, 128);
+  osThreadDef(sensorTask, StartDefaultTask, osPriorityNormal, 0, 256);
   sensorTaskHandle = osThreadCreate(osThread(sensorTask), NULL);
 
   /* definition and creation of commTask */
-  osThreadDef(commTask, StartCommTask, osPriorityNormal, 0, 128);
+  osThreadDef(commTask, StartCommTask, osPriorityNormal, 0, 256);
   commTaskHandle = osThreadCreate(osThread(commTask), NULL);
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
+  if ((sensorTaskHandle == NULL) || (commTaskHandle == NULL)) {
+      Error_Handler();
+  }
+  App_CreateTasks();
   /* USER CODE END RTOS_THREADS */
 
   /* Start scheduler */
@@ -374,12 +386,14 @@ static void MX_IWDG_Init(void)
   /* USER CODE END IWDG_Init 1 */
   hiwdg.Instance = IWDG;
   hiwdg.Init.Prescaler = IWDG_PRESCALER_64;
-  hiwdg.Init.Reload = 4095;
+  hiwdg.Init.Reload = 1000;
   if (HAL_IWDG_Init(&hiwdg) != HAL_OK)
   {
     Error_Handler();
   }
   /* USER CODE BEGIN IWDG_Init 2 */
+  /* @implements REQ-WDG-003: prescaler 64, reload 1000 -> ~2 s (1.36..3.76 s
+   * over the LSI tolerance), refreshed only by the watchdog task. */
 
   /* USER CODE END IWDG_Init 2 */
 
@@ -540,11 +554,8 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
 	if(GPIO_Pin == GPIO_PIN_8)
     {
-        if (canRxSemaphoreHandle != NULL) {
-            BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-            xSemaphoreGiveFromISR((SemaphoreHandle_t)canRxSemaphoreHandle, &xHigherPriorityTaskWoken);
-            portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
-        }
+        /* MCP2515 INT: timestamp for the latency measurement, wake CAN RX task */
+        App_CanRxIsr();
     }
 }
 
@@ -582,64 +593,70 @@ void HAL_SPI_TxCpltCallback(SPI_HandleTypeDef *hspi) {
 void StartDefaultTask(void const * argument)
 {
   /* USER CODE BEGIN 5 */
+	/* @implements REQ-WDG-001 REQ-SAF-001 REQ-FI-001 REQ-TIM-001 */
 	SensorData_t current_data = {0};
-		MPU6050_Data_t imu_data = {0};
-		uint16_t lidar_dist = 0;
+	MPU6050_Data_t imu_data = {0};
+	uint16_t lidar_dist = 0;
 
-		uint8_t imu_error_count = 0;
-		uint8_t lidar_error_count = 0;
+	MPU6050_Init(&hi2c1);
 
-		MPU6050_Init(&hi2c1);
+	for(;;)
+	{
+	    uint32_t t_start = App_Cycles();
+	    bool imu_ok = false;
+	    bool dist_ok = false;
+	    bool adc_ok = false;
+#if (APP_FAULT_INJECTION != 0U)
+	    bool imu_injected = FaultInj_IsActive(FI_IMU_I2C);
+#else
+	    bool imu_injected = false;
+#endif
 
-		for(;;)
-		{
-		    if (osMutexWait(i2cMutexHandle, 50) == osOK)
-		    {
-		        if(MPU6050_Read_DMA(&hi2c1, &imu_data, i2cRxSemaphoreHandle)) {
-		            imu_error_count = 0;
-		            current_data.imu_x = imu_data.x;
-		            current_data.imu_y = imu_data.y;
-		            current_data.imu_z = imu_data.z;
-		        } else {
-		            imu_error_count++;
-		        }
+	    App_CheckIn(APP_TASK_SENSOR);
+	    current_data.sample_cycles = t_start;
 
-		        if(VL53L0X_StartMeasurement(&hi2c1)) {
-		            osDelay(30);
+	    if (osMutexWait(i2cMutexHandle, 50) == osOK)
+	    {
+	        /* Fault injection: behave as if the IMU had dropped off the bus. */
+	        if(!imu_injected &&
+	           MPU6050_Read_DMA(&hi2c1, &imu_data, i2cRxSemaphoreHandle)) {
+	            imu_ok = true;
+	            current_data.imu_x = imu_data.x;
+	            current_data.imu_y = imu_data.y;
+	            current_data.imu_z = imu_data.z;
+	        }
 
-		            if(VL53L0X_ReadDistance_DMA(&hi2c1, &lidar_dist, i2cRxSemaphoreHandle)) {
-		                lidar_error_count = 0;
-		                current_data.lidar_mm = lidar_dist;
-		            } else {
-		                lidar_error_count++;
-		            }
-		        } else {
-		            lidar_error_count++;
-		        }
+	        if(VL53L0X_StartMeasurement(&hi2c1)) {
+	            osDelay(30);
+	            if(VL53L0X_ReadDistance_DMA(&hi2c1, &lidar_dist, i2cRxSemaphoreHandle)) {
+	                dist_ok = true;
+	                current_data.lidar_mm = lidar_dist;
+	            }
+	        }
 
-		        osMutexRelease(i2cMutexHandle);
-		    }
-		    else {
-		        imu_error_count++;
-		        lidar_error_count++;
-		    }
+	        osMutexRelease(i2cMutexHandle);
+	    }
 
-		    if(imu_error_count >= 3) {
-		    }
-		    if(lidar_error_count >= 3) {
-		        current_data.lidar_mm = 0xFFFF;
-		    }
+	    HAL_ADC_Start(&hadc1);
+	    if (HAL_ADC_PollForConversion(&hadc1, 10) == HAL_OK) {
+	        adc_ok = true;
+	        current_data.pot_value = (uint16_t)HAL_ADC_GetValue(&hadc1);
+	    }
 
-		    HAL_ADC_Start(&hadc1);
-		    if (HAL_ADC_PollForConversion(&hadc1, 10) == HAL_OK) {
-		        current_data.pot_value = HAL_ADC_GetValue(&hadc1);
-		    }
+	    /* Consecutive failures and data age are judged by the safety monitor. */
+	    App_ReportSensor(SAFETY_SENSOR_IMU, imu_ok);
+	    App_ReportSensor(SAFETY_SENSOR_DIST, dist_ok);
+	    App_ReportSensor(SAFETY_SENSOR_ADC, adc_ok);
 
-		    xQueueSend((QueueHandle_t)DataQueueHandle, &current_data, 0);
+	    current_data.valid = (uint8_t)((imu_ok ? NODE_VALID_IMU : 0U) |
+	                                   (dist_ok ? NODE_VALID_DIST : 0U) |
+	                                   (adc_ok ? NODE_VALID_ADC : 0U));
 
-		    HAL_IWDG_Refresh(&hiwdg);
-		    osDelay(100);
-		}
+	    xQueueSend((QueueHandle_t)DataQueueHandle, &current_data, 0);
+
+	    App_RecordTiming(APP_TIMING_SENSOR_CYCLE, Timing_Elapsed(t_start, App_Cycles()));
+	    osDelay(APP_SENSOR_PERIOD_MS);
+	}
   /* USER CODE END 5 */
 }
 
@@ -653,38 +670,51 @@ void StartDefaultTask(void const * argument)
 void StartCommTask(void const * argument)
 {
   /* USER CODE BEGIN StartCommTask */
-	SensorData_t received_data;
-	CAN_MSG msg_imu;
-	CAN_MSG msg_rest;
-	  for(;;)
-	  {
-	      if (xQueueReceive((QueueHandle_t)DataQueueHandle, &received_data, portMAX_DELAY) == pdTRUE)
-	      {
-	    	msg_imu.id = 0x100;
-			msg_imu.dlc = 6;
+	/* @implements REQ-WDG-001 REQ-SAF-006 REQ-FI-001 REQ-TIM-001 */
+	SensorData_t sample = {0};
+	NodeTxCounters_t counters = {0};
+	CanFrame_t frames[NODE_MAX_FRAMES];
 
-			msg_imu.data[0] = (received_data.imu_x >> 8) & 0xFF; // X High
-			msg_imu.data[1] = received_data.imu_x & 0xFF;        // X Low
-			msg_imu.data[2] = (received_data.imu_y >> 8) & 0xFF; // Y High
-			msg_imu.data[3] = received_data.imu_y & 0xFF;        // Y Low
-			msg_imu.data[4] = (received_data.imu_z >> 8) & 0xFF; // Z High
-			msg_imu.data[5] = received_data.imu_z & 0xFF;        // Z Low
+	for(;;)
+	{
+	    /* Bounded wait: the task must keep checking in, and must keep sending
+	     * the safe-state frame, even when no samples arrive. */
+	    bool have_sample = (xQueueReceive((QueueHandle_t)DataQueueHandle, &sample,
+	                                      pdMS_TO_TICKS(APP_COMM_QUEUE_TIMEOUT_MS)) == pdTRUE);
+	    uint32_t t_start = App_Cycles();
+	    uint32_t faults = 0U;
 
-			MCP2515_Send(&msg_imu);
+#if (APP_FAULT_INJECTION != 0U)
+	    /* Fault injection: the task stays scheduled but stops checking in,
+	     * so only the task supervision can catch it (-> IWDG reset). */
+	    while (FaultInj_IsActive(FI_TASK_STALL)) {
+	        osDelay(10);
+	    }
+#endif
+	    App_CheckIn(APP_TASK_COMM);
 
-			osDelay(5);
+	    SafetyState_t state = App_SafetyEvaluate(&faults);
 
-			msg_rest.id = 0x101;
-			msg_rest.dlc = 4;
+	    if (have_sample || (state == SAFETY_STATE_SAFE))
+	    {
+	        uint8_t n = NodeMsg_Build(&sample, state, faults, &counters, frames);
 
-			msg_rest.data[0] = (received_data.lidar_mm >> 8) & 0xFF;
-			msg_rest.data[1] = received_data.lidar_mm & 0xFF;
-			msg_rest.data[2] = (received_data.pot_value >> 8) & 0xFF;
-			msg_rest.data[3] = received_data.pot_value & 0xFF;
+	        for (uint8_t i = 0; i < n; i++) {
+#if (APP_FAULT_INJECTION != 0U)
+	            if (FaultInj_IsActive(FI_CAN_TX_CORRUPT)) {
+	                FaultInj_CorruptFrame(&frames[i]);
+	            }
+#endif
+	            (void)MCP2515_Send(&frames[i]);
+	        }
 
-			MCP2515_Send(&msg_rest);
-	      }
-	  }
+	        uint32_t t_end = App_Cycles();
+	        App_RecordTiming(APP_TIMING_COMM_TX, Timing_Elapsed(t_start, t_end));
+	        if (have_sample) {
+	            App_RecordTiming(APP_TIMING_E2E, Timing_Elapsed(sample.sample_cycles, t_end));
+	        }
+	    }
+	}
   /* USER CODE END StartCommTask */
 }
 

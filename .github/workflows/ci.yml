@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: Host unit tests and coverage
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unit tests (ASan + UBSan)
+        run: |
+          cmake -S tests -B build/tests
+          cmake --build build/tests -j
+          ctest --test-dir build/tests --output-on-failure
+
+      - name: Structural coverage (100 % lines and branches)
+        run: tools/coverage.sh build/coverage
+
+      - name: Bus tool self-test
+        run: python3 tools/can_master.py --selftest
+
+  misra:
+    name: MISRA C:2012 (cppcheck)
+    runs-on: ubuntu-24.04
+    env:
+      CPPCHECK_VERSION: "2.19.1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache cppcheck
+        id: cache-cppcheck
+        uses: actions/cache@v4
+        with:
+          path: ~/cppcheck
+          key: cppcheck-${{ env.CPPCHECK_VERSION }}-ubuntu-24.04
+
+      # Same version as used locally: MISRA addon results differ between versions.
+      - name: Build cppcheck
+        if: steps.cache-cppcheck.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$CPPCHECK_VERSION" https://github.com/danmar/cppcheck.git /tmp/cppcheck-src
+          cmake -S /tmp/cppcheck-src -B /tmp/cppcheck-build -DCMAKE_BUILD_TYPE=Release \
+            -DUSE_MATCHCOMPILER=ON -DCMAKE_INSTALL_PREFIX="$HOME/cppcheck" \
+            -DFILESDIR="$HOME/cppcheck/share/Cppcheck"
+          cmake --build /tmp/cppcheck-build -j4
+          cmake --install /tmp/cppcheck-build
+          cp -r /tmp/cppcheck-src/platforms "$HOME/cppcheck/share/Cppcheck/"
+
+      - name: MISRA check
+        run: |
+          echo "$HOME/cppcheck/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/cppcheck/bin:$PATH"
+          python3 tools/misra_check.py build/misra/misra_report.md
+
+      - name: Upload MISRA report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: misra-report
+          path: build/misra/misra_report.md
+
+  firmware:
+    name: Firmware build and static stack analysis
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ARM toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-none-eabi libnewlib-arm-none-eabi binutils-arm-none-eabi
+
+      - name: Build firmware (Debug configuration)
+        run: tools/build_firmware.sh build/firmware
+
+      - name: Static worst-case stack per task
+        run: python3 tools/stack_analysis.py build/firmware build/firmware/stack_report.md
+
+      - name: Upload firmware and reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: |
+            build/firmware/DataLogger.elf
+            build/firmware/DataLogger.map
+            build/firmware/stack_report.md
